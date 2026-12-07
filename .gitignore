@@ -76,3 +76,5 @@ artifacts/
 !*.[Cc]ache/
 
 !Plugin/**
+# Copied here by the post-build step when the standalone solution is built
+/Rock/
