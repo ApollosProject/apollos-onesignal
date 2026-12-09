@@ -26,9 +26,11 @@ using Rock.Data;
 using Rock.Model;
 using Rock.Security;
 using Rock.Web.Cache;
-using Apollos.OneSignal.RestAPIv3.Client;
 using Apollos.OneSignal.RestAPIv3.Client.Resources;
 using Apollos.OneSignal.RestAPIv3.Client.Resources.Notifications;
+using Apollos.OneSignal.RestAPIv3.Client.Serializers;
+using Newtonsoft.Json.Linq;
+using RestSharp;
 
 namespace Rock.Communication.Transport
 {
@@ -51,6 +53,68 @@ namespace Rock.Communication.Transport
         {
             string storedValue = GetAttributeValue( "RestAPIKey" );
             return Encryption.DecryptString( storedValue ) ?? storedValue;
+        }
+
+        private const string OneSignalApiUrl = "https://onesignal.com/api/v1";
+
+        /// <summary>
+        /// Sends a notification through OneSignal and checks that it went out.
+        /// The client library's create call doesn't report failed sends, so the
+        /// request is made here and the response read directly.
+        /// </summary>
+        /// <param name="options">The notification to send.</param>
+        /// <param name="notificationId">The OneSignal notification id, when one was created.</param>
+        /// <returns>Null when OneSignal sent the notification, otherwise a short reason it didn't.</returns>
+        private string CreateNotification( NotificationCreateOptions options, out string notificationId )
+        {
+            notificationId = null;
+
+            var request = new RestRequest( "notifications", Method.POST );
+            request.AddHeader( "Authorization", string.Format( "Basic {0}", GetRestApiKey() ) );
+            request.RequestFormat = DataFormat.Json;
+            request.JsonSerializer = new NewtonsoftJsonSerializer();
+            request.AddBody( options );
+
+            IRestResponse response = new RestClient( OneSignalApiUrl ).Execute( request );
+
+            if ( response.ResponseStatus != ResponseStatus.Completed )
+            {
+                if ( response.ErrorException != null )
+                {
+                    ExceptionLogService.LogException( new Exception( "Could not reach OneSignal.", response.ErrorException ), null );
+                }
+
+                return "Could not reach OneSignal";
+            }
+
+            int statusCode = ( int ) response.StatusCode;
+            if ( statusCode < 200 || statusCode > 299 )
+            {
+                return string.Format( "OneSignal rejected the request (HTTP {0})", statusCode );
+            }
+
+            JObject result;
+            try
+            {
+                result = JObject.Parse( response.Content ?? string.Empty );
+            }
+            catch ( Newtonsoft.Json.JsonReaderException )
+            {
+                return "OneSignal returned an unreadable response";
+            }
+
+            // OneSignal answers 200 with an empty id, and lists the reasons in
+            // "errors", when none of the targeted devices could be sent to (for
+            // example, when every id is invalid or unsubscribed).
+            string id = result.Value<string>( "id" );
+            int? recipients = result.Value<int?>( "recipients" );
+            if ( string.IsNullOrWhiteSpace( id ) || recipients == 0 )
+            {
+                return "OneSignal did not send the notification to any device";
+            }
+
+            notificationId = id;
+            return null;
         }
 
         private const string NoDevicesStatusNote = "No active personal devices with notifications enabled";
@@ -333,8 +397,6 @@ namespace Rock.Communication.Transport
                                         var jsonData = Newtonsoft.Json.JsonConvert.DeserializeObject<PushData>(data);
                                         var url = jsonData.Url;
                                         string appId = GetAttributeValue("AppId");
-                                        string restApiKey = GetRestApiKey();
-                                        OneSignalClient client = new OneSignalClient(restApiKey);
 
                                         var options = new NotificationCreateOptions
                                         {
@@ -344,53 +406,52 @@ namespace Rock.Communication.Transport
 
                                         options.Headings.Add(LanguageCodes.English, title);
                                         options.Contents.Add(LanguageCodes.English, message);
-                                        options.Url = url; 
-                                        NotificationCreateResult response = client.Notifications.Create(options);
+                                        options.Url = url;
 
-                                        bool failed = !string.IsNullOrWhiteSpace(response.Error);
+                                        string notificationId;
+                                        string sendError = CreateNotification( options, out notificationId );
 
-                                        var status = failed ? CommunicationRecipientStatus.Failed : CommunicationRecipientStatus.Delivered;
+                                        recipient.TransportEntityTypeName = this.GetType().FullName;
 
-                                        if (failed)
+                                        if ( sendError != null )
                                         {
-                                            recipient.StatusNote = "OneSignal failed to notify devices";
+                                            recipient.Status = CommunicationRecipientStatus.Failed;
+                                            recipient.StatusNote = sendError;
                                         }
                                         else
                                         {
+                                            recipient.Status = CommunicationRecipientStatus.Delivered;
                                             recipient.SendDateTime = RockDateTime.Now;
-                                        }
+                                            recipient.UniqueMessageId = notificationId;
 
-                                        recipient.Status = status;
-                                        recipient.TransportEntityTypeName = this.GetType().FullName;
-                                        recipient.UniqueMessageId = response.Id;
-
-                                        try
-                                        {
-                                            var historyService = new HistoryService(recipientRockContext);
-                                            historyService.Add(new History
+                                            try
                                             {
-                                                CreatedByPersonAliasId = communication.SenderPersonAliasId,
-                                                EntityTypeId = personEntityTypeId,
-                                                CategoryId = communicationCategoryId,
-                                                EntityId = recipient.PersonAlias.PersonId,
-                                                Verb = History.HistoryVerb.Sent.ConvertToString().ToUpper(),
-                                                ChangeType = History.HistoryChangeType.Record.ToString(),
-                                                ValueName = "Push Notification",
-                                                Caption = message.Truncate(200),
-                                                RelatedEntityTypeId = communicationEntityTypeId,
-                                                RelatedEntityId = communication.Id
-                                            });
+                                                var historyService = new HistoryService(recipientRockContext);
+                                                historyService.Add(new History
+                                                {
+                                                    CreatedByPersonAliasId = communication.SenderPersonAliasId,
+                                                    EntityTypeId = personEntityTypeId,
+                                                    CategoryId = communicationCategoryId,
+                                                    EntityId = recipient.PersonAlias.PersonId,
+                                                    Verb = History.HistoryVerb.Sent.ConvertToString().ToUpper(),
+                                                    ChangeType = History.HistoryChangeType.Record.ToString(),
+                                                    ValueName = "Push Notification",
+                                                    Caption = message.Truncate(200),
+                                                    RelatedEntityTypeId = communicationEntityTypeId,
+                                                    RelatedEntityId = communication.Id
+                                                });
+                                            }
+                                            catch (Exception ex)
+                                            {
+                                                ExceptionLogService.LogException(ex, null);
+                                            }
                                         }
-                                        catch (Exception ex)
-                                        {
-                                            ExceptionLogService.LogException(ex, null);
-                                        }
-
                                     }
                                     catch (Exception ex)
                                     {
                                         recipient.Status = CommunicationRecipientStatus.Failed;
                                         recipient.StatusNote = "OneSignal Exception: " + ex.Message;
+                                        ExceptionLogService.LogException(ex, null);
                                     }
                                 }
                             }
@@ -413,6 +474,7 @@ namespace Rock.Communication.Transport
         /// <param name="to">The OneSignal subscription ids of the devices to send to.</param>
         /// <param name="emailMessage">The email message.</param>
         /// <param name="mergeFields">The merge fields.</param>
+        /// <exception cref="Exception">OneSignal did not send the notification.</exception>
         //private void PushMessage( Sender sender, List<string> to, RockPushMessage pushMessage, Dictionary<string, object> mergeFields )
         private void PushMessage( List<string> to, RockPushMessage pushMessage, Dictionary<string, object> mergeFields )
         {
@@ -421,8 +483,6 @@ namespace Rock.Communication.Transport
             string message = ResolveText( pushMessage.Message, pushMessage.CurrentPerson, pushMessage.EnabledLavaCommands, mergeFields, pushMessage.AppRoot, pushMessage.ThemeRoot );
             string url = ResolveText(pushMessage.Data.Url, pushMessage.CurrentPerson, pushMessage.EnabledLavaCommands, mergeFields, pushMessage.AppRoot, pushMessage.ThemeRoot);
             string appId = GetAttributeValue( "AppId" );
-            string restApiKey = GetRestApiKey();
-            OneSignalClient client = new OneSignalClient( restApiKey );
 
             var options = new NotificationCreateOptions
             {
@@ -433,7 +493,13 @@ namespace Rock.Communication.Transport
             options.Headings.Add(LanguageCodes.English, title );
             options.Contents.Add(LanguageCodes.English, message );
             options.Url = url;
-            client.Notifications.Create(options );
+
+            string notificationId;
+            string sendError = CreateNotification( options, out notificationId );
+            if ( sendError != null )
+            {
+                throw new Exception( sendError );
+            }
 
         }
     }
