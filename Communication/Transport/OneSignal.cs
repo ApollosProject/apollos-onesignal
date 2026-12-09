@@ -53,6 +53,118 @@ namespace Rock.Communication.Transport
             return Encryption.DecryptString( storedValue ) ?? storedValue;
         }
 
+        private const string NoDevicesStatusNote = "No active personal devices with notifications enabled";
+
+        /// <summary>
+        /// Gets the OneSignal subscription ids of a person's devices in Rock,
+        /// across all of the person's aliases. Only active devices with
+        /// notifications turned on are returned.
+        /// </summary>
+        private static List<string> GetPersonDeviceIds( RockContext rockContext, int personId )
+        {
+            var personAliasIds = new PersonAliasService( rockContext ).Queryable()
+                .Where( a => a.PersonId == personId )
+                .Select( a => a.Id );
+
+            var deviceIds = new PersonalDeviceService( rockContext ).Queryable()
+                .Where( d =>
+                    d.PersonAliasId.HasValue &&
+                    personAliasIds.Contains( d.PersonAliasId.Value ) &&
+                    d.IsActive &&
+                    d.NotificationsEnabled &&
+                    d.DeviceRegistrationId != null &&
+                    d.DeviceRegistrationId != "" )
+                .Select( d => d.DeviceRegistrationId )
+                .ToList();
+
+            return ToSubscriptionIds( deviceIds );
+        }
+
+        /// <summary>
+        /// Keeps only the given device ids that belong to an active device in
+        /// Rock with notifications turned on.
+        /// </summary>
+        private static List<string> GetRegisteredDeviceIds( RockContext rockContext, List<string> deviceIds )
+        {
+            var requestedIds = ToSubscriptionIds( deviceIds );
+            if ( !requestedIds.Any() )
+            {
+                return requestedIds;
+            }
+
+            var registeredIds = new PersonalDeviceService( rockContext ).Queryable()
+                .Where( d =>
+                    requestedIds.Contains( d.DeviceRegistrationId ) &&
+                    d.IsActive &&
+                    d.NotificationsEnabled )
+                .Select( d => d.DeviceRegistrationId )
+                .ToList();
+
+            return ToSubscriptionIds( registeredIds );
+        }
+
+        /// <summary>
+        /// Gets the OneSignal subscription ids to send a RockMessage recipient's
+        /// push to. A recipient with a person gets that person's devices, limited
+        /// to the devices the caller picked when it named any. A recipient with
+        /// no person gets only the devices it named that Rock has on record.
+        /// </summary>
+        private static List<string> GetRecipientDeviceIds( RockContext rockContext, RockMessageRecipient recipient )
+        {
+            var requestedIds = ( recipient.To ?? string.Empty )
+                .Split( new[] { ',' }, StringSplitOptions.RemoveEmptyEntries )
+                .ToList();
+
+            if ( !recipient.PersonId.HasValue )
+            {
+                return GetRegisteredDeviceIds( rockContext, requestedIds );
+            }
+
+            var personDeviceIds = GetPersonDeviceIds( rockContext, recipient.PersonId.Value );
+
+            // Only push recipients carry device ids in To; other recipient types
+            // hold an email address or similar there.
+            var selectedIds = recipient is RockPushMessageRecipient ? ToSubscriptionIds( requestedIds ) : new List<string>();
+            if ( !selectedIds.Any() )
+            {
+                return personDeviceIds;
+            }
+
+            return personDeviceIds
+                .Where( id => selectedIds.Contains( id, StringComparer.OrdinalIgnoreCase ) )
+                .ToList();
+        }
+
+        /// <summary>
+        /// Trims and de-duplicates device ids, dropping any that are not a
+        /// OneSignal subscription id (a UUID). Rock can also hold device tokens
+        /// from other push providers, which OneSignal would reject.
+        /// </summary>
+        private static List<string> ToSubscriptionIds( IEnumerable<string> deviceIds )
+        {
+            return deviceIds
+                .Where( id => !string.IsNullOrWhiteSpace( id ) )
+                .Select( id => id.Trim() )
+                .Where( id => IsSubscriptionId( id ) )
+                .Distinct( StringComparer.OrdinalIgnoreCase )
+                .ToList();
+        }
+
+        private static bool IsSubscriptionId( string deviceId )
+        {
+            Guid parsed;
+            return Guid.TryParse( deviceId, out parsed );
+        }
+
+        private static string NoDevicesMessage( RockMessageRecipient recipient )
+        {
+            var who = recipient.PersonId.HasValue
+                ? string.Format( "person {0}", recipient.PersonId.Value )
+                : "an anonymous recipient";
+
+            return string.Format( "{0} for {1}.", NoDevicesStatusNote, who );
+        }
+
         /// <summary>
         /// Sends the specified rock message.
         /// </summary>
@@ -76,45 +188,65 @@ namespace Rock.Communication.Transport
                 }
 
                 var recipients = rockMessage.GetRecipients();
-                RockContext rockContext = new RockContext();
 
-                if ( pushMessage.SendSeperatelyToEachRecipient )
+                using ( var rockContext = new RockContext() )
                 {
-                    foreach ( var recipient in recipients )
+                    if ( pushMessage.SendSeperatelyToEachRecipient )
+                    {
+                        foreach ( var recipient in recipients )
+                        {
+                            try
+                            {
+                                var deviceIds = GetRecipientDeviceIds( rockContext, recipient );
+                                if ( !deviceIds.Any() )
+                                {
+                                    errorMessages.Add( NoDevicesMessage( recipient ) );
+                                    continue;
+                                }
+
+                                foreach ( var mergeField in mergeFields )
+                                {
+                                    recipient.MergeFields.AddOrIgnore( mergeField.Key, mergeField.Value );
+                                }
+
+                                PushMessage( deviceIds, pushMessage, recipient.MergeFields );
+                            }
+                            catch ( Exception ex )
+                            {
+                                errorMessages.Add( ex.Message );
+                                ExceptionLogService.LogException( ex, null );
+                            }
+                        }
+                    }
+                    else
                     {
                         try
                         {
-                            foreach ( var mergeField in mergeFields )
+                            var deviceIds = new List<string>();
+                            foreach ( var recipient in recipients )
                             {
-                                recipient.MergeFields.AddOrIgnore( mergeField.Key, mergeField.Value );
+                                var recipientDeviceIds = GetRecipientDeviceIds( rockContext, recipient );
+                                if ( recipientDeviceIds.Any() )
+                                {
+                                    deviceIds.AddRange( recipientDeviceIds );
+                                }
+                                else
+                                {
+                                    errorMessages.Add( NoDevicesMessage( recipient ) );
+                                }
                             }
-                            Person recipientPerson = ( Person ) recipient.MergeFields.GetValueOrNull( "Person" );
-                            string personAliasId = recipientPerson.Aliases.FirstOrDefault().Id.ToString();
-                            PushMessage( new List<string> { personAliasId }, pushMessage, recipient.MergeFields );
+
+                            deviceIds = deviceIds.Distinct( StringComparer.OrdinalIgnoreCase ).ToList();
+                            if ( deviceIds.Any() )
+                            {
+                                PushMessage( deviceIds, pushMessage, mergeFields );
+                            }
                         }
                         catch ( Exception ex )
                         {
                             errorMessages.Add( ex.Message );
                             ExceptionLogService.LogException( ex, null );
                         }
-                    }
-                }
-                else
-                {
-                    try
-                    {
-                        foreach( var recipient in recipients )
-                        {
-                            Person recipientPerson = (Person)mergeFields.GetValueOrNull("Person");
-                            string personAliasId = recipientPerson.Aliases.FirstOrDefault().Id.ToString();
-                            recipient.MergeFields.Add("PersonAliasId", personAliasId);
-                        }
-                        PushMessage( recipients.Select( r => r.MergeFields.GetValueOrNull("PersonAliasId").ToString() ).ToList(), pushMessage, mergeFields );
-                    }
-                    catch ( Exception ex )
-                    {
-                        errorMessages.Add( ex.Message );
-                        ExceptionLogService.LogException( ex, null );
                     }
                 }
             }
@@ -179,7 +311,17 @@ namespace Rock.Communication.Transport
                         {
                             if (ValidRecipient(recipient, communication.IsBulkCommunication))
                             {
-                                if ( recipient.PersonAliasId.HasValue )
+                                var personId = recipient.PersonAlias?.PersonId;
+                                var deviceIds = personId.HasValue
+                                    ? GetPersonDeviceIds( recipientRockContext, personId.Value )
+                                    : new List<string>();
+
+                                if ( !deviceIds.Any() )
+                                {
+                                    recipient.Status = CommunicationRecipientStatus.Failed;
+                                    recipient.StatusNote = NoDevicesStatusNote;
+                                }
+                                else
                                 {
                                     try
                                     {
@@ -197,7 +339,7 @@ namespace Rock.Communication.Transport
                                         var options = new NotificationCreateOptions
                                         {
                                             AppId = new Guid(appId),
-                                            IncludeExternalUserIds = new List<string> { recipient.PersonAliasId.ToString() }
+                                            IncludePlayerIds = deviceIds
                                         };
 
                                         options.Headings.Add(LanguageCodes.English, title);
@@ -268,7 +410,7 @@ namespace Rock.Communication.Transport
         /// Pushes the message.
         /// </summary>
         /// <param name="sender">The sender.</param>
-        /// <param name="to">To.</param>
+        /// <param name="to">The OneSignal subscription ids of the devices to send to.</param>
         /// <param name="emailMessage">The email message.</param>
         /// <param name="mergeFields">The merge fields.</param>
         //private void PushMessage( Sender sender, List<string> to, RockPushMessage pushMessage, Dictionary<string, object> mergeFields )
@@ -285,7 +427,7 @@ namespace Rock.Communication.Transport
             var options = new NotificationCreateOptions
             {
                 AppId = new Guid( appId ),
-                IncludeExternalUserIds = to
+                IncludePlayerIds = to
             };
 
             options.Headings.Add(LanguageCodes.English, title );
