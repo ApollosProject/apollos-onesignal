@@ -39,3 +39,6 @@ A Rock transport for OneSignal. Allows notifications to enabled devices through 
 <img src="images/rock-medium-settings.png" />
 
 Now you’re all set to send push notifications through Rock!
+
+## Removing the Transport
+The OneSignal `REST API Key` stays in the Rock database after the DLLs are removed. If you stop using this transport, rotate the REST API key on the OneSignal `Settings` page under `Keys & IDs` so the saved key no longer works.

@@ -24,6 +24,7 @@ using System.Net.Mail;
 using Rock.Attribute;
 using Rock.Data;
 using Rock.Model;
+using Rock.Security;
 using Rock.Web.Cache;
 using Apollos.OneSignal.RestAPIv3.Client;
 using Apollos.OneSignal.RestAPIv3.Client.Resources;
@@ -38,9 +39,19 @@ namespace Rock.Communication.Transport
     [Export( typeof( TransportComponent ) )]
     [ExportMetadata( "ComponentName", "OneSignal" )]
     [TextField( "AppId", "The App Id for your OneSignal account", true, "", "", 1 )]
-    [TextField( "RestAPIKey", "The Rest API key for your OneSignal account", true, "", "", 2)]
+    [EncryptedTextField( "RestAPIKey", "The Rest API key for your OneSignal account", true, "", "", 2, isPassword: true )]
     class OneSignal : TransportComponent
     {
+        /// <summary>
+        /// Gets the OneSignal REST API key. Keys saved before this setting was
+        /// encrypted are still stored as plain text and cannot be decrypted, so
+        /// those are returned as-is until an admin saves the setting again.
+        /// </summary>
+        private string GetRestApiKey()
+        {
+            string storedValue = GetAttributeValue( "RestAPIKey" );
+            return Encryption.DecryptString( storedValue ) ?? storedValue;
+        }
 
         /// <summary>
         /// Sends the specified rock message.
@@ -180,7 +191,7 @@ namespace Rock.Communication.Transport
                                         var jsonData = Newtonsoft.Json.JsonConvert.DeserializeObject<PushData>(data);
                                         var url = jsonData.Url;
                                         string appId = GetAttributeValue("AppId");
-                                        string restApiKey = GetAttributeValue("RestAPIKey");
+                                        string restApiKey = GetRestApiKey();
                                         OneSignalClient client = new OneSignalClient(restApiKey);
 
                                         var options = new NotificationCreateOptions
@@ -268,7 +279,7 @@ namespace Rock.Communication.Transport
             string message = ResolveText( pushMessage.Message, pushMessage.CurrentPerson, pushMessage.EnabledLavaCommands, mergeFields, pushMessage.AppRoot, pushMessage.ThemeRoot );
             string url = ResolveText(pushMessage.Data.Url, pushMessage.CurrentPerson, pushMessage.EnabledLavaCommands, mergeFields, pushMessage.AppRoot, pushMessage.ThemeRoot);
             string appId = GetAttributeValue( "AppId" );
-            string restApiKey = GetAttributeValue( "RestAPIKey" );
+            string restApiKey = GetRestApiKey();
             OneSignalClient client = new OneSignalClient( restApiKey );
 
             var options = new NotificationCreateOptions
